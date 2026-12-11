@@ -12,6 +12,7 @@ import sqlite3
 import string
 import time
 
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -319,11 +320,40 @@ class Bot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
         self.ready_once = False
+        self.web_runner = None
+
+    async def start_health_server(self):
+        """Expose a lightweight HTTP endpoint for Render and Cron-job.org."""
+        async def health(_request):
+            return web.json_response({
+                "status": "ok",
+                "service": "URA Alliances",
+                "discord_connected": self.is_ready(),
+            })
+
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_get("/health", health)
+
+        self.web_runner = web.AppRunner(app)
+        await self.web_runner.setup()
+
+        port = int(os.getenv("PORT", "10000"))
+        site = web.TCPSite(self.web_runner, host="0.0.0.0", port=port)
+        await site.start()
+        print(f"HTTP health server listening on 0.0.0.0:{port}")
 
     async def setup_hook(self):
+        await self.start_health_server()
         await load_handshake_emoji()
         self.add_view(build_hub())
         await sync_if_changed()
+
+    async def close(self):
+        if self.web_runner is not None:
+            await self.web_runner.cleanup()
+            self.web_runner = None
+        await super().close()
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id})")
