@@ -3,7 +3,7 @@
 Setup in your server (owner / Manage Server):
   /request-channel #channel   -> where the Partnership Request panel lives
   /alliance-channel #channel  -> where finished partnerships are posted
-  /unally [server]            -> cancel a partnership (staff can pick any ally)
+  /unally [code]              -> cancel a partnership by Alliance ID (staff can use any code)
 """
 import os
 import random
@@ -267,6 +267,11 @@ class Store:
             self.db.execute("ALTER TABLE alliances ADD COLUMN kind TEXT NOT NULL DEFAULT 'clan'")
         except sqlite3.OperationalError:
             pass
+        for col in ("owner_name", "owner_username", "owner_avatar"):
+            try:
+                self.db.execute(f"ALTER TABLE alliances ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
         self.db.commit()
 
     def by_owner(self, owner_id: int):
@@ -275,11 +280,15 @@ class Store:
     def by_guild(self, guild_id: int):
         return self.db.execute("SELECT * FROM alliances WHERE guild_id=?", (guild_id,)).fetchone()
 
+    def by_code(self, code: str):
+        code = re.sub(r"[^A-Za-z0-9]", "", code).upper()  # tolerate spaces / `backticks` when pasted
+        return self.db.execute("SELECT * FROM alliances WHERE code=?", (code,)).fetchone()
+
     def by_message(self, message_id: int):
         return self.db.execute("SELECT * FROM alliances WHERE message_id=?", (message_id,)).fetchone()
 
     def all(self):
-        return self.db.execute("SELECT guild_id, name FROM alliances ORDER BY name").fetchall()
+        return self.db.execute("SELECT guild_id, name, code FROM alliances ORDER BY name").fetchall()
 
     def code_taken(self, code: str) -> bool:
         return self.db.execute("SELECT 1 FROM alliances WHERE code=?", (code,)).fetchone() is not None
@@ -497,6 +506,22 @@ def simple_view(message: str, *, accessory=None) -> discord.ui.LayoutView:
     return view
 
 
+def profile_card(rec: dict) -> list:
+    """Profile-card style block for the representative (avatar, name, username, View Profile button)."""
+    url = f"https://discord.com/users/{rec['owner_id']}"
+    view_btn = discord.ui.Button(style=discord.ButtonStyle.link, label="View Profile", emoji="👤", url=url)
+    name = rec.get("owner_name")
+    if not name:  # older partnerships saved before this feature: refreshed on their next edit
+        return [discord.ui.Section(text(f"**Representative**\n<@{rec['owner_id']}>"), accessory=view_btn)]
+    body = text(f"-# Representative\n## {name}\n{rec.get('owner_username') or ''}")
+    if rec.get("owner_avatar"):
+        return [
+            discord.ui.Section(body, accessory=discord.ui.Thumbnail(rec["owner_avatar"])),
+            discord.ui.ActionRow(view_btn),
+        ]
+    return [discord.ui.Section(body, accessory=view_btn)]
+
+
 def ally_view(rec: dict, *, timeout=None, top=(), bottom=()) -> discord.ui.LayoutView:
     view = discord.ui.LayoutView(timeout=timeout)
     for item in top:
@@ -507,7 +532,6 @@ def ally_view(rec: dict, *, timeout=None, top=(), bottom=()) -> discord.ui.Layou
         f"URA now stands beside **{rec['name']}**. Backup flows both ways from today."
     )
     details = text(
-        f"**Representative:** <@{rec['owner_id']}>\n"
         f"**Type:** {rec['kind'].title()}\n"
         f"**Server ID:** `{rec['guild_id']}`\n"
         f"**Members:** `{rec['members']:,} • {rec['online']:,} online`\n"
@@ -519,6 +543,9 @@ def ally_view(rec: dict, *, timeout=None, top=(), bottom=()) -> discord.ui.Layou
     else:
         c.add_item(head)
         c.add_item(details)
+    c.add_item(sep())
+    for item in profile_card(rec):
+        c.add_item(item)
     c.add_item(sep())
     c.add_item(text(f"## What is {rec['name']}?\n{rec['bio_what']}"))
     c.add_item(sep())
@@ -737,6 +764,9 @@ async def handle_link(interaction, existing, link, kind, style):
 async def show_preview(interaction, existing, info, kind, style, what, why):
     rec = {
         "owner_id": interaction.user.id,
+        "owner_name": clean(interaction.user.display_name)[:80],
+        "owner_username": f"@{interaction.user.name}",
+        "owner_avatar": interaction.user.display_avatar.replace(size=128, static_format="png").url,
         "code": existing["code"] if existing else new_code(),
         "guild_id": info["guild_id"],
         "name": info["name"],
@@ -848,32 +878,32 @@ async def allied_autocomplete(interaction: discord.Interaction, current: str):
         return []
     cur = current.lower()
     return [
-        app_commands.Choice(name=r["name"][:100], value=str(r["guild_id"]))
+        app_commands.Choice(name=f"{r['name'][:70]} ({r['code']})", value=r["code"])
         for r in store.all()
-        if cur in r["name"].lower() or cur in str(r["guild_id"])
+        if cur in r["name"].lower() or cur in r["code"].lower()
     ][:25]
 
 
-@bot.tree.command(name="unally", description="Cancel a partnership.")
+@bot.tree.command(name="unally", description="Cancel a partnership using its Alliance ID.")
 @app_commands.guild_only()
-@app_commands.describe(server="Allied server to un-ally (staff only). Leave empty to cancel your own partnership.")
-@app_commands.autocomplete(server=allied_autocomplete)
-async def unally_cmd(interaction: discord.Interaction, server: str | None = None):
+@app_commands.describe(code="Alliance ID shown on the partnership post. Leave empty to cancel your own.")
+@app_commands.autocomplete(code=allied_autocomplete)
+async def unally_cmd(interaction: discord.Interaction, code: str | None = None):
     can_manage = is_staff(interaction) or await bot.is_owner(interaction.user)
-    if server:
-        if not can_manage:
+    if code:
+        rec = store.by_code(code)
+        if not rec:
             return await interaction.response.send_message(
-                "You need Manage Server to cancel another server's partnership.", ephemeral=True
+                "No partnership found with that Alliance ID. Copy it from the partnership post.", ephemeral=True
             )
-        if not server.isdigit():
+        if not can_manage and rec["owner_id"] != interaction.user.id:
             return await interaction.response.send_message(
-                "Pick a server from the list, or paste its server ID.", ephemeral=True
+                "You can only cancel your own partnership. Staff (Manage Server) can cancel any.", ephemeral=True
             )
-        rec = store.by_guild(int(server))
     else:
         rec = store.by_owner(interaction.user.id)
-    if not rec:
-        return await interaction.response.send_message("No partnership found.", ephemeral=True)
+        if not rec:
+            return await interaction.response.send_message("No partnership found.", ephemeral=True)
 
     async def yes(i: discord.Interaction):
         await i.response.defer()
