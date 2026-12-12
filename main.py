@@ -1,96 +1,117 @@
-"""URA | Alliances - free alliance bot (discord.py 2.6+, Components V2, SQLite).
+    if old_ch and old_msg:
+        try:
+            await (await get_channel(old_ch)).get_partial_message(old_msg).delete()
+        except discord.HTTPException:
+            pass
+    try:
+        msg = await post_panel(channel)
+    except discord.Forbidden:
+        return await interaction.followup.send(
+            f"❌ Discord blocked me from posting in {channel.mention}. Check my channel permissions "
+            "(View Channel, Send Messages, Read Message History) and that no channel override denies them.",
+            ephemeral=True,
+        )
+    except discord.HTTPException as e:
+        print(f"Panel post failed: {e!r}")
+        return await interaction.followup.send(f"❌ Couldn't post the panel: `{e.text or e}`", ephemeral=True)
+    except Exception as e:
+        print(f"Panel post failed: {e!r}")
+        return await interaction.followup.send(f"❌ Unexpected error: `{e!r}`", ephemeral=True)
+    await interaction.followup.send(f"Panel posted in {channel.mention}. [Open it]({msg.jump_url})", ephemeral=True)
 
-Setup in your server (owner / Manage Server):
-  /request-channel #channel   -> where the Partnership Request panel lives
-  /alliance-channel #channel  -> where finished partnerships are posted
-  /unally [code]              -> cancel a partnership by Alliance ID (staff can use any code)
-"""
-import os
-import random
-import re
-import sqlite3
-import string
-import time
 
-from aiohttp import web
-import discord
-from discord import app_commands
-from discord.ext import commands
-from dotenv import load_dotenv
+@bot.tree.command(name="alliance-channel", description="Set the channel where partnerships are posted.")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+@app_commands.describe(channel="Where finished partnerships are announced")
+async def alliance_channel_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not (is_staff(interaction) or await bot.is_owner(interaction.user)):
+        return await interaction.response.send_message("You need Manage Server for this.", ephemeral=True)
+    if not can_post(channel):
+        return await interaction.response.send_message(
+            f"I can't post in {channel.mention}. Give me View Channel, Send Messages and Read Message History there.",
+            ephemeral=True,
+        )
+    store.set_meta("alliance_channel_id", str(channel.id))
+    await interaction.response.send_message(f"New partnerships will be posted in {channel.mention}.", ephemeral=True)
 
-load_dotenv()
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-DB_PATH = os.getenv("DB_PATH", "alliances.sqlite3")
-MIN_MEMBERS = 50
-ACCENT = discord.Colour(0x000000)  # black border (0x1E1F22 gives a subtle visible edge on dark theme)
-SHOW_SERVER_ICON = True  # set False to remove the allied server's icon from listings too
+async def allied_autocomplete(interaction: discord.Interaction, current: str):
+    if not (is_staff(interaction) or await bot.is_owner(interaction.user)):
+        return []
+    cur = current.lower()
+    return [
+        app_commands.Choice(name=f"{r['name'][:70]} ({r['code']})", value=r["code"])
+        for r in store.all()
+        if cur in r["name"].lower() or cur in r["code"].lower()
+    ][:25]
 
-# Custom handshake emoji. On startup the bot looks for an application emoji named "handshake";
-# if it doesn't exist it uploads handshake.png (next to this file) automatically.
-# To use an emoji you already have, put its full form in .env, e.g. HANDSHAKE_EMOJI=<:handshake:123456789012345678>
-HANDSHAKE_NAME = "handshake"
-HANDSHAKE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handshake.png")
-handshake = discord.PartialEmoji.from_str("🤝")  # fallback until the custom one loads
 
-# Default bios: 15 variants per server type. One is picked at random every time (never the same one twice in a row).
-# Each entry is (what_is_your_server, why_join). {name} is replaced with the server's name.
-DEFAULT_BIOS = {
-    "clan": [
-        (
-            "{name} is a TSB clan built on teamwork, discipline and steady improvement. "
-            "We train together, back each other up in fights, and push for the top as one squad.",
-            "Join for active members, fair leadership and people who actually show up. "
-            "New or experienced, you'll find a squad to grow with and allies who have your back.",
-        ),
-        (
-            "{name} is a competitive TSB clan where every member fights for the squad. "
-            "We spar, review our fights and sharpen our skills together every week.",
-            "Join if you want active teammates, honest feedback and a clan that backs you in every fight. "
-            "Whatever your skill level, there's a spot for you.",
-        ),
-        (
-            "{name} is a close-knit TSB clan focused on loyalty and real improvement. "
-            "Our members train daily and never leave a teammate fighting alone.",
-            "You'll find reliable teammates, regular training and leaders who listen. "
-            "If you want a clan that actually stays active, this is it.",
-        ),
-        (
-            "{name} is a rising TSB clan with a simple goal: get stronger together. "
-            "We run training sessions, group fights and friendly spars to keep everyone improving.",
-            "Come grow with a squad that celebrates progress and helps you fix your weak spots. "
-            "Everyone starts somewhere, and we'll help you climb.",
-        ),
-        (
-            "{name} is an organized TSB clan that values discipline, respect and teamwork. "
-            "We play as a unit and take every fight with a plan.",
-            "Join for fair leadership, clear structure and a squad that respects its members. "
-            "You'll always know where you stand and who has your back.",
-        ),
-        (
-            "{name} is a TSB clan of dedicated players who love the grind. "
-            "We hop into servers as a group, practice combos and help each other master the game.",
-            "If you want to level up your gameplay with people who care, you belong here. "
-            "Our members share tips, plays and wins every day.",
-        ),
-        (
-            "{name} is a battle-ready TSB clan that stands strong against unfair fights. "
-            "We protect our own and answer when our allies call for backup.",
-            "Join a clan that never leaves you outnumbered. "
-            "Strong teammates, quick backup and a squad that fights as one.",
-        ),
-        (
-            "{name} is a TSB clan that mixes serious training with a good time. "
-            "We take fights seriously, but we never forget to enjoy playing together.",
-            "You'll get skilled teammates, active chats and plenty of fights to jump into. "
-            "Come for the competition and stay for the squad.",
-        ),
-        (
-            "{name} is a growing TSB clan built by players who wanted a better team experience. "
-            "We focus on activity, communication and loyalty.",
-            "Join for active members, clear communication and leaders who show up. "
-            "We want players who commit, and a clan that commits back.",
-        ),
-        (
-            "{name} is a TSB clan where skill meets teamwork. "
-            "We study the meta, refine our strategies and bring that energy to every fight.",
+@bot.tree.command(name="unally", description="Cancel a partnership using its Alliance ID.")
+@app_commands.guild_only()
+@app_commands.describe(code="Alliance ID shown on the partnership post. Leave empty to cancel your own.")
+@app_commands.autocomplete(code=allied_autocomplete)
+async def unally_cmd(interaction: discord.Interaction, code: str | None = None):
+    can_manage = is_staff(interaction) or await bot.is_owner(interaction.user)
+    if code:
+        rec = store.by_code(code)
+        if not rec:
+            return await interaction.response.send_message(
+                "No partnership found with that Alliance ID. Copy it from the partnership post.", ephemeral=True
+            )
+        if not can_manage and rec["owner_id"] != interaction.user.id:
+            return await interaction.response.send_message(
+                "You can only cancel your own partnership. Staff (Manage Server) can cancel any.", ephemeral=True
+            )
+    else:
+        rec = store.by_owner(interaction.user.id)
+        if not rec:
+            return await interaction.response.send_message("No partnership found.", ephemeral=True)
+
+    async def yes(i: discord.Interaction):
+        await i.response.defer()
+        try:
+            channel = await get_channel(rec["channel_id"])
+            await channel.get_partial_message(rec["message_id"]).delete()
+        except (discord.HTTPException, TypeError):
+            pass
+        store.delete(rec["owner_id"])
+        await i.edit_original_response(view=simple_view(f"Partnership with **{rec['name']}** cancelled."))
+
+    async def no(i: discord.Interaction):
+        await i.response.edit_message(view=simple_view("Kept. Nothing changed."))
+
+    y = discord.ui.Button(style=discord.ButtonStyle.danger, label="Yes, cancel it")
+    n = discord.ui.Button(style=discord.ButtonStyle.secondary, label="Keep it")
+    y.callback, n.callback = yes, no
+    view = discord.ui.LayoutView(timeout=120)
+    view.add_item(
+        discord.ui.Container(
+            text(f"### Cancel this partnership?\nThis removes the partnership with **{rec['name']}**."),
+            discord.ui.ActionRow(y, n),
+            accent_colour=ACCENT,
+        )
+    )
+    await interaction.response.send_message(view=view, ephemeral=True)
+
+
+@bot.tree.error
+async def on_tree_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    print(f"Command error: {error!r}")
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+    try:
+        await send("Something went wrong running that command.", ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("Set DISCORD_TOKEN in your .env file.")
+    try:
+        bot.run(TOKEN)
+    except discord.HTTPException as e:
+        if e.status == 429 or "1015" in str(e):
+            print("Rate limited by Discord (Cloudflare 1015). Sleeping 30 minutes before exiting.")
+            time.sleep(1800)
+        raise
